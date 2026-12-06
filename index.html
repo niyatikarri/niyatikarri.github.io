@@ -70,13 +70,13 @@
               <h3><a href="p3-link-state-routing.html">Link-State Routing Control Plane</a></h3>
               <span class="tag">L3 · routing</span>
             </div>
-            <p>The control plane for a link-state router: it runs Dijkstra over the topology, derives next-hops from the predecessor tree, and publishes each new forwarding table as an atomic generation so the data plane never reads a half-updated table.</p>
+            <p>The two core methods of a link-state router's control plane: deriving the next-hop forwarding table from a shortest-path tree, and the controller that validates each topology event, recomputes, and publishes the new table as an atomic generation so the data plane never reads a half-updated one.</p>
             <div class="links">
               <a href="p3-link-state-routing.html">Case study &rarr;</a>
               <a href="https://github.com/niyatikarri/link-state-routing" target="_blank" rel="noopener">Source on GitHub &rarr;</a>
             </div>
             <div class="chips">
-              <span class="chip">Dijkstra</span>
+              <span class="chip">Next-hop derivation</span>
               <span class="chip">Atomic snapshot publish</span>
               <span class="chip">Lifecycle invariants</span>
               <span class="chip">Java</span>

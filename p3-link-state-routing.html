@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Link-State Routing Control Plane — Niyati Karri</title>
-  <meta name="description" content="The control plane for a link-state router in Java: Dijkstra shortest paths, predecessor-to-next-hop derivation, and atomic generation publishing so the data plane never reads a half-built forwarding table.">
+  <meta name="description" content="A link-state router's control plane in Java: deriving a next-hop forwarding table from a shortest-path tree, and publishing each table as an atomic generation so the data plane never reads a half-built one. CSC 138 project.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
@@ -31,7 +31,7 @@
         <div class="case-meta">
           <span class="tag">Java (JDK 21)</span>
           <span class="tag">L3 · routing</span>
-          <span class="tag">Dijkstra</span>
+          <span class="tag">Shortest-path routing</span>
           <span class="tag">CSC 138 · Computer Networks</span>
         </div>
       </div>
@@ -43,19 +43,19 @@
         <!-- 1. PROBLEM & BOUNDARY -->
         <h2><span class="n">01</span> The problem, and what I built</h2>
         <p>A link-state router learns the whole topology — every node and link — and from it must compute, for each destination, the single correct <em>next hop</em>: the one neighbour to forward a packet to so it travels the shortest path. The hard part isn't the shortest-path math; it's that the topology keeps changing, and the forwarding table has to be recomputed and republished live while the data plane is reading it.</p>
-        <p>I implemented <code>cpe.java</code>, the control-plane engine: it ingests topology, computes shortest paths with Dijkstra, derives a next-hop table from the result, and publishes each table as a versioned generation that the data plane can read safely.</p>
+        <p>My work was the two methods at the heart of that engine: <code>ForwardingTableBuilder.build</code>, which turns a shortest-path tree into a next-hop forwarding table, and <code>RoutingController.handle</code>, which validates each topology event, drives the recomputation, and publishes the new table as a generation the data plane can read safely.</p>
 
         <div class="callout">
           <p class="label">What I built vs. provided scaffold</p>
-          <p><strong>Mine:</strong> <code>cpe.java</code> — the shortest-path computation, the predecessor-to-next-hop derivation, the generation publishing, and the lifecycle validation.</p>
-          <p><strong>Provided as scaffold:</strong> the data-plane forwarding engine and the test harness that replays topologies and queries the forwarding table. The repo README and the source header both state this split.</p>
+          <p><strong>Mine</strong> — the two <code>TODO</code> methods inside the provided <code>cpe.java</code> starter: <code>ForwardingTableBuilder.build</code> (the predecessor-tree → next-hop derivation, including unreachable handling and returning an unmodifiable table) and <code>RoutingController.handle</code> (the ordered validate → recompute → publish lifecycle, advancing one generation per accepted event).</p>
+          <p><strong>Provided as scaffold</strong> — everything else in the engine: the TCP server and virtual-thread connection handling, the <code>DijkstraSolver</code> that computes the shortest-path tree, the graph and record types, the forwarding store, the JSON wire layer, and the two test drivers. The source header states this split, and so does the repo README.</p>
         </div>
 
         <!-- 2. ARCHITECTURE -->
         <h2><span class="n">02</span> Architecture &amp; the decisions that matter</h2>
 
-        <h3>From shortest paths to next hops</h3>
-        <p>Dijkstra gives you distances and a <em>predecessor tree</em> — for each node, the node you arrived from on the best path. But a forwarding table doesn't want the predecessor; it wants the <strong>first hop out</strong>. So for each destination I walk the predecessor chain back toward the source, and the next hop is the neighbour one step off the source. Computing it this way (rather than storing a full path per destination) keeps the table compact: one next-hop entry per destination.</p>
+        <h3>From a shortest-path tree to next hops</h3>
+        <p>The provided solver hands back distances and a <em>predecessor tree</em> — for each node, the node you arrived from on the best path. But a forwarding table doesn't want the predecessor; it wants the <strong>first hop out</strong>. So in <code>build</code>, for each destination I walk the predecessor chain back toward the source and take the last node before the source as the next hop. A destination the solver never reached gets an explicit <em>unreachable</em> entry rather than a bogus route, and the whole table is returned unmodifiable so a reader can't accidentally mutate a published generation. Storing one next-hop entry per destination (instead of a full path) keeps the table compact.</p>
 
         <figure class="figure">
           <svg viewBox="0 0 860 170" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Predecessor tree from source S; next hop to destination D is the first node on the path out of S.">
@@ -88,27 +88,28 @@
         </figure>
 
         <h3>Atomic generation publishing — the core invariant</h3>
-        <p>This is the decision that makes the engine safe to run live. Each time the topology changes, I build the <em>entire</em> new forwarding table for a new generation, and only then publish it by swapping a single reference. The data plane either sees the whole old table or the whole new one — <strong>never a partially-updated table</strong>. A reader mid-lookup can't catch the table halfway through a rebuild, because the table it holds is never mutated in place; a new one replaces it atomically.</p>
-        <p>Each generation carries a monotonically increasing number, and I order events by a high-resolution timestamp so the engine can tell a newer generation from a stale one. That ordering is what lets the next decision — rejecting stale input — be correct.</p>
+        <p>This is the decision in <code>handle</code> that makes the engine safe to run live. For each accepted event I take <em>one</em> snapshot of the graph, build the complete forwarding table for every source router from that snapshot, and only then publish it as a single new generation. The data plane either sees the whole old generation or the whole new one — <strong>never a half-updated table</strong>, because nothing is mutated in place; a complete snapshot replaces the previous one.</p>
+        <p>The whole method is one <code>synchronized</code>, ordered path: no overlapping recomputations, no late publish landing on top of a newer one. The generation number advances <strong>exactly once per accepted event</strong> (even if a link is re-reported in the same state), and I stamp acceptance, compute-start, compute-finish, and publish times with <code>System.nanoTime()</code> so every published generation carries an ordered record of when it happened.</p>
 
-        <h3>Lifecycle validation — fail loudly on misuse</h3>
-        <p>The control plane has a lifecycle (configure → publish → query), and calling it out of order, or with a malformed topology, is a programming error, not a routing event. Rather than silently producing a wrong table, the engine rejects these with <code>IllegalStateException</code> (wrong lifecycle phase) and <code>IllegalArgumentException</code> (malformed input). Failing loudly at the boundary means a bug upstream surfaces at its cause instead of as a mysterious wrong route three steps later.</p>
+        <h3>Lifecycle validation — fail loudly, change nothing</h3>
+        <p>The control plane has a lifecycle: it accepts exactly one initialization, and no link change may arrive before it. In <code>handle</code> I enforce that with <code>IllegalStateException</code> — a second init, or a link change before init, is rejected rather than allowed to produce a wrong table. The key guarantee is that a <strong>rejected event leaves the published generation and its tables unchanged</strong>: the engine answers with an error, but the last good routing state is still installed and still queryable.</p>
 
         <!-- 3. VERIFICATION -->
         <h2><span class="n">03</span> How I proved it works</h2>
-        <p>The engine is verified against two suites: the data-plane <strong>forwarding tests (9/9)</strong>, which replay a topology and assert that querying the published table returns the correct next hop for every destination, and the <strong>control-plane tests (25/25)</strong>, which cover generation ordering, lifecycle rejections, and malformed input.</p>
-        <p>The invariants I specifically checked hold:</p>
+        <p>I verified my two methods at two levels. First, a suite of <strong>9 focused unit tests</strong> drives <code>ForwardingTableBuilder.build</code> directly — self-routes, direct neighbours, multi-hop paths, unreachable destinations, equal-cost tie-breaking, billion-scale path costs, and a check that the returned table is genuinely unmodifiable and that a rebuild drops routes that no longer exist. All 9 pass.</p>
+        <p>Second, a Python integration test drives the whole running engine over TCP and checks it against an <strong>independent Floyd-Warshall oracle</strong> — a shortest-path implementation written a completely different way, so the two agreeing is real evidence rather than the code grading itself. It walks a 5-router network through initialization, link failures, a partition, and recovery, and after every step compares the engine's published tables and per-query answers to the oracle, for every source-destination pair.</p>
+        <p>The invariants it confirms:</p>
         <ul>
-          <li><strong>Unreachable destinations</strong> — a node with no path from the source produces no next-hop entry rather than a bogus one.</li>
-          <li><strong>Stale generations</strong> — an out-of-order or superseded update is rejected, not applied over a newer table.</li>
-          <li><strong>Consistent reads</strong> — a query always resolves against one complete generation, never a mix.</li>
-          <li><strong>Deterministic tie-breaking</strong> — equal-cost paths resolve the same way every run, so the table is reproducible.</li>
+          <li><strong>Unreachable destinations</strong> — a router with no path gets an explicit <em>unreachable</em> entry, never a bogus hop.</li>
+          <li><strong>Rejections don't corrupt state</strong> — invalid or out-of-lifecycle requests are refused and the installed generation stays exactly as it was.</li>
+          <li><strong>Consistent reads</strong> — every snapshot and query resolves against one whole generation, and the generation number advances once per accepted change.</li>
+          <li><strong>Deterministic results</strong> — tables are built in sorted order and match the oracle exactly, so runs reproduce.</li>
         </ul>
 
         <!-- 4. EVIDENCE + IMPROVE -->
         <h2><span class="n">04</span> What I'd do next</h2>
         <ul>
-          <li><strong>Incremental recomputation.</strong> Today a topology change triggers a full Dijkstra run. For large graphs, an incremental shortest-path update (recomputing only the affected subtree) would cut the cost of each change.</li>
+          <li><strong>Incremental recomputation.</strong> Today a single link change triggers a full recomputation of every source's table. For large graphs, an incremental update (recomputing only the sources and destinations the change actually affects) would cut the cost of each event.</li>
           <li><strong>Equal-cost multi-path (ECMP).</strong> The table stores one next hop per destination; keeping several equal-cost next hops would let the data plane load-balance across them.</li>
           <li><strong>Convergence metrics.</strong> Timestamping each generation already exists; exposing how long the control plane takes to converge after a change would make it observable in operation.</li>
         </ul>
